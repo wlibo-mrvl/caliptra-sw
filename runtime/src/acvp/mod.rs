@@ -34,6 +34,9 @@ mod stage;
 
 pub(crate) use stage::STAGE_SIZE;
 
+/// Largest message the quote target takes (the Runtime alias CSR target's limit).
+pub(crate) const QUOTE_MESSAGE_MAX: usize = 512;
+
 /// What a target handler produced.
 pub(crate) enum Outcome {
     /// The operation succeeded; this many bytes of result are in the output buffer.
@@ -188,6 +191,7 @@ fn dispatch(
         ACVP_TARGET_SPDM_SET_KEY => cm::spdm_set_key(drivers, fields),
         ACVP_TARGET_SPDM_GET_IV => cm::spdm_get_iv(drivers, out),
         ACVP_TARGET_ATTESTED_ECC_CSR | ACVP_TARGET_RT_ALIAS_ECC_CSR => csr::sign(drivers, target, fields, out),
+        ACVP_TARGET_QUOTE_PCRS_ECC384 => csr::quote_pcrs(drivers, fields, out),
         ACVP_TARGET_HEADER_VENDOR_ECC | ACVP_TARGET_HEADER_OWNER_ECC => {
             verify::header_ecc(drivers, target, fields)
         }

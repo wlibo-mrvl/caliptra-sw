@@ -175,6 +175,10 @@ pub struct Drivers {
     /// [ACVP] Staging buffer for ACVP_TEST requests larger than the 16 KiB mailbox (see acvp/stage.rs).
     #[cfg(feature = "acvp")]
     pub acvp_stage: [u8; crate::acvp::STAGE_SIZE],
+
+    /// [ACVP] The lab's message for the next QUOTE_PCRS_ECC384 (see `GetPcrQuoteCmd`), set by the ACVP_TEST target.
+    #[cfg(feature = "acvp")]
+    pub acvp_quote_message: Option<ArrayVec<u8, { crate::acvp::QUOTE_MESSAGE_MAX }>>,
 }
 
 impl Drivers {
@@ -237,6 +241,8 @@ impl Drivers {
             mcu_fw_info: crate::get_mcu_fw_size::McuFwInfo::default(),
             #[cfg(feature = "acvp")]
             acvp_stage: [0; crate::acvp::STAGE_SIZE],
+            #[cfg(feature = "acvp")]
+            acvp_quote_message: None,
         })
     }
 

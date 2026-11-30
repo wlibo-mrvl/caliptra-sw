@@ -123,6 +123,11 @@ pub const ACVP_TARGET_CM_ECDSA_VERIFY: u32 = 0x0804;
 /// Runtime must have booted normally.
 pub const ACVP_TARGET_ATTESTED_ECC_CSR: u32 = 0x0810;
 pub const ACVP_TARGET_RT_ALIAS_ECC_CSR: u32 = 0x0811;
+/// QUOTE_PCRS_ECC384 (`get_pcr_quote`): an `acvp` build of `GetPcrQuoteCmd` signs the lab's message with the Runtime alias key
+/// instead of the hardware PCR hash (the quote's own key, the FMC alias key, is use-locked against firmware): SHA-512 of the message on the SHA engine, the first 48 bytes signed through the normal sign
+/// flow (the ECC engine's PCR_SIGN mode takes its message and key from hardware and cannot sign a message of our choosing).
+/// Fields: [message]. Response data: qx(48) || qy(48) || r(48) || s(48) || digest(48), the digest being the quote's; qx, qy is the Runtime alias key.
+pub const ACVP_TARGET_QUOTE_PCRS_ECC384: u32 = 0x0812;
 /// `verify_header` arms (ECDSA SigVer): the message is hashed with the accelerator digest that `verify_header`
 /// uses (the SHA accelerator reads it from the mailbox), then the unchanged `verify_ecc_sig` runs on the digest
 /// (`acvp` patch in image/verify). 0x0820 = vendor arm (the `sha384_digest` entries), 0x0821 = owner arm (the

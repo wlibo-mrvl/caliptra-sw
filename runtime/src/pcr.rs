@@ -18,7 +18,10 @@ use caliptra_common::mailbox_api::{
     AlgorithmType, ExtendPcrReq, GetPcrLogResp, IncrementPcrResetCounterReq, MailboxRespHeader,
     QuotePcrsEcc384Req, QuotePcrsEcc384Resp, QuotePcrsMldsa87Req, QuotePcrsMldsa87Resp,
 };
-use caliptra_drivers::{CaliptraError, CaliptraResult, PcrId};
+use caliptra_drivers::{
+    Array4x12, Array4x16, Array4x8, CaliptraError, CaliptraResult, Ecc384PrivKeyIn, Ecc384Signature,
+    KeyReadArgs, PcrId,
+};
 use zerocopy::{FromBytes, IntoBytes};
 
 pub struct IncrementPcrResetCounterCmd;
@@ -51,6 +54,41 @@ impl IncrementPcrResetCounterCmd {
 
 pub struct GetPcrQuoteCmd;
 impl GetPcrQuoteCmd {
+    /// The PCR hash (the SHA engine hashes the PCR vault and the nonce) and the ECC signature over it (the ECC engine
+    /// in PCR_SIGN mode, which takes the hash and the signing key from hardware side channels).
+    fn pcr_hash_and_sign_ecc384(
+        drivers: &mut Drivers,
+        nonce: Array4x8,
+    ) -> CaliptraResult<(Array4x16, Ecc384Signature)> {
+        // [ACVP patch] An `acvp` build signs the lab's message when the ACVP_TEST target has set one. The ECC engine's
+        // PCR_SIGN mode cannot sign a message of our choosing (its message and key are hardwired), and the key it signs with
+        // (the FMC alias key, key vault slot 7) is use-locked against firmware. So the message is hashed with SHA-512 on the
+        // SHA engine and signed through the normal sign flow on the same ECC engine with the Runtime alias key, as the CSR
+        // generators do. The PCR hash is the first 48 bytes of that SHA-512 digest, as in the quote, and the response is
+        // built exactly as in production.
+        #[cfg(feature = "acvp")]
+        if let Some(message) = drivers.acvp_quote_message.take() {
+            let pcr_hash = drivers.sha2_512_384.sha512_digest(&message)?;
+            let hash_bytes = <[u8; 64]>::from(pcr_hash);
+            let digest_bytes: [u8; 48] = hash_bytes
+                .get(..48)
+                .and_then(|d| <[u8; 48]>::try_from(d).ok())
+                .ok_or(CaliptraError::RUNTIME_INTERNAL)?;
+            let digest = Array4x12::from(digest_bytes);
+            let rt_pub_key = drivers.persistent_data.get().rom.fht.rt_dice_ecc_pub_key;
+            let key_id = Drivers::get_key_id_rt_ecc_priv_key(drivers)?;
+            let priv_key = Ecc384PrivKeyIn::Key(KeyReadArgs::new(key_id));
+            let signature =
+                drivers
+                    .ecc384
+                    .sign(priv_key, &rt_pub_key, &digest, &mut drivers.trng)?;
+            return Ok((pcr_hash, signature));
+        }
+        let pcr_hash = drivers.sha2_512_384.gen_pcr_hash(nonce)?;
+        let signature = drivers.ecc384.pcr_sign_flow(&mut drivers.trng)?;
+        Ok((pcr_hash, signature))
+    }
+
     #[cfg_attr(feature = "cfi", cfi_impl_fn)]
     #[inline(never)]
     pub(crate) fn execute(
@@ -65,9 +103,8 @@ impl GetPcrQuoteCmd {
             AlgorithmType::Ecc384 => {
                 let args = QuotePcrsEcc384Req::ref_from_bytes(cmd_bytes)
                     .map_err(|_| CaliptraError::RUNTIME_MAILBOX_INVALID_PARAMS)?;
-                let pcr_hash = drivers.sha2_512_384.gen_pcr_hash(args.nonce.into())?;
-
-                let signature = drivers.ecc384.pcr_sign_flow(&mut drivers.trng)?;
+                let (pcr_hash, signature) =
+                    Self::pcr_hash_and_sign_ecc384(drivers, args.nonce.into())?;
 
                 let resp = mutrefbytes::<QuotePcrsEcc384Resp>(resp)?;
                 resp.hdr = MailboxRespHeader::default();

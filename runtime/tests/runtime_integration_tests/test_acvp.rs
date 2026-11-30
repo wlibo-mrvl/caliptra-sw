@@ -1732,3 +1732,58 @@ fn test_acvp_pcr_extend_with_request_prefix() {
     m.extend_from_slice(&ext);
     assert_eq!(pcr4(&mut model), Sha384::digest(&m).to_vec(), "EXTEND_PCR still extends the PCR");
 }
+
+/// `get_pcr_quote` (QUOTE_PCRS_ECC384) signing the lab's message: the quote's digest is the first 48 bytes of SHA-512 of the
+/// message, and the signature verifies under the Runtime alias key the target reports. The production quote command still
+/// works afterwards, with the hardware PCR hash (no message is left behind).
+#[test]
+fn test_acvp_quote_pcrs_signs_the_message() {
+    use p384::ecdsa::signature::hazmat::PrehashVerifier;
+    use p384::ecdsa::{Signature, VerifyingKey};
+    use zerocopy::FromBytes;
+    let mut model = acvp_model();
+    let mut first_key: Option<Vec<u8>> = None;
+    let verifying_key = |qx: &[u8], qy: &[u8]| {
+        let mut sec1 = vec![0x04u8];
+        sec1.extend_from_slice(qx);
+        sec1.extend_from_slice(qy);
+        (VerifyingKey::from_sec1_bytes(&sec1).expect("a valid public key"), sec1)
+    };
+    for len in [1usize, 128, 500] {
+        let msg = data(len, 0x81);
+        let out = ok(acvp_call(&mut model, ACVP_TARGET_QUOTE_PCRS_ECC384, &[&msg]));
+        assert_eq!(out.len(), 240);
+        let (vk, sec1) = verifying_key(&out[..48], &out[48..96]);
+        let sig = Signature::from_scalars(
+            <[u8; 48]>::try_from(&out[96..144]).unwrap(),
+            <[u8; 48]>::try_from(&out[144..192]).unwrap(),
+        )
+        .unwrap();
+        let digest = Sha512::digest(&msg);
+        assert_eq!(&out[192..240], &digest[..48], "the quote's digest, message length {len}");
+        vk.verify_prehash(&digest[..48], &sig)
+            .expect("the signature verifies under the Runtime alias key");
+        match &first_key {
+            None => first_key = Some(sec1),
+            Some(k) => assert_eq!(k, &sec1, "same key every time"),
+        }
+    }
+    // An over-long message is a malformed request.
+    let req = build_req(ACVP_TARGET_QUOTE_PCRS_ECC384, &[&data(513, 1)]);
+    assert!(model.mailbox_execute(u32::from(CommandId::ACVP_TEST), &req).is_err());
+
+    // The production command still uses the hardware PCR hash: the digest is SHA-512 of the PCRs and the nonce.
+    let mut req = vec![0u8; 4];
+    req.extend_from_slice(&[0xf5u8; 32]);
+    let id = u32::from(CommandId::QUOTE_PCRS_ECC384);
+    let chk = calc_checksum(id, &req[4..]);
+    req[..4].copy_from_slice(&chk.to_le_bytes());
+    let resp = model.mailbox_execute(id, &req).unwrap().expect("response");
+    let quote = QuotePcrsEcc384Resp::read_from_bytes(resp.as_slice()).unwrap();
+    let mut h = Sha512::new();
+    for pcr in quote.pcrs.iter() {
+        h.update(pcr);
+    }
+    h.update(quote.nonce);
+    assert_eq!(&quote.digest[..], &h.finalize()[..48], "the production quote hashes the PCRs and the nonce");
+}
