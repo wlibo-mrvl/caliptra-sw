@@ -101,6 +101,12 @@ pub struct CmStorage {
     // being derived from the CMK seed.
     #[cfg(feature = "acvp")]
     acvp_pub_key: Option<Ecc384PubKey>,
+    // [ACVP patch] Vector key for the next `spdm_gcm_init_common` (replaces the derived key) and the IV the
+    // last call used, both set / read by the ACVP_TEST targets.
+    #[cfg(feature = "acvp")]
+    acvp_spdm_key: Option<LEArray4x8>,
+    #[cfg(feature = "acvp")]
+    acvp_spdm_iv: Option<LEArray4x3>,
 }
 
 impl CmStorage {
@@ -1440,7 +1446,16 @@ impl Commands {
             &cmk.key_material[..cmk.length as usize],
             spdm_version,
         )?;
+        // [ACVP patch] An `acvp` build encrypts under the vector key stored by the ACVP_TEST target (once) instead
+        // of the key derived above, and records the IV below so the target can report it. The derived IV (with
+        // the counter XOR) is used as in production.
+        #[cfg(feature = "acvp")]
+        let key = drivers.cryptographic_mailbox.acvp_take_spdm_key(key);
         let iv = Self::xor_iv(&iv, spdm_counter, flags.counter_big_endian() == 1);
+        #[cfg(feature = "acvp")]
+        drivers
+            .cryptographic_mailbox
+            .acvp_set_spdm_iv(LEArray4x3::new(iv.0));
         let iv = AesGcmIv::Array(&iv);
 
         let unencrypted_context = drivers

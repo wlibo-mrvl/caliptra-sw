@@ -105,3 +105,27 @@ impl CmStorage {
             .ok_or(CaliptraError::RUNTIME_MAILBOX_INVALID_PARAMS)
     }
 }
+
+impl CmStorage {
+    /// Stores the vector key the next `spdm_gcm_init_common` uses in place of the key it derives.
+    pub(crate) fn acvp_set_spdm_key(&mut self, key: LEArray4x8) {
+        self.acvp_spdm_key = Some(key);
+    }
+
+    /// Returns the stored vector key (once), or `derived` when none was stored.
+    pub(crate) fn acvp_take_spdm_key(&mut self, derived: LEArray4x8) -> LEArray4x8 {
+        self.acvp_spdm_key.take().unwrap_or(derived)
+    }
+
+    /// Records the IV the last `spdm_gcm_init_common` call used.
+    pub(crate) fn acvp_set_spdm_iv(&mut self, iv: LEArray4x3) {
+        self.acvp_spdm_iv = Some(iv);
+    }
+
+    /// Takes the recorded IV (once per `spdm_gcm_init_common` call).
+    pub(crate) fn acvp_take_spdm_iv(&mut self) -> CaliptraResult<LEArray4x3> {
+        self.acvp_spdm_iv
+            .take()
+            .ok_or(CaliptraError::RUNTIME_MAILBOX_INVALID_PARAMS)
+    }
+}

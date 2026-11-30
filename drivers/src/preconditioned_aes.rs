@@ -68,14 +68,22 @@ pub fn preconditioned_aes_encrypt(
     let subkey = match aes_key {
         AesKey::KV(kv) => AesKey::KV(KeyReadArgs { id: kv.id }),
         AesKey::Split(_, _) | AesKey::Array(_) => {
-            AesKey::Array(
-                // Truncate the 64 byte HmacTag to 32 bytes so we can use it as an AES-256 key
-                output_array
-                    .as_bytes()
-                    .get(..32)
-                    .and_then(|arr| <LEArray4x8>::ref_from_bytes(arr).ok())
-                    .ok_or(CaliptraError::RUNTIME_DRIVER_PRECONDITIONED_AES_ENCRYPT_ERROR)?,
-            )
+            // Truncate the 64 byte HmacTag to 32 bytes so we can use it as an AES-256 key
+            let derived = output_array
+                .as_bytes()
+                .get(..32)
+                .and_then(|arr| <LEArray4x8>::ref_from_bytes(arr).ok())
+                .ok_or(CaliptraError::RUNTIME_DRIVER_PRECONDITIONED_AES_ENCRYPT_ERROR)?;
+            // [ACVP patch] An `acvp` build encrypts under the key the caller passed in `AesKey::Array`
+            // (the lab's vector key) instead of the key derived above. The salt, the HMAC-KDF run and
+            // the TRNG IV are unchanged.
+            #[cfg(feature = "acvp")]
+            let derived = if let AesKey::Array(vector_key) = aes_key {
+                vector_key
+            } else {
+                derived
+            };
+            AesKey::Array(derived)
         }
     };
 

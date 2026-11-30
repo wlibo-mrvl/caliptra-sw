@@ -1141,6 +1141,10 @@ fn test_acvp_replay_generated_chain_script() {
     };
     let text = std::fs::read_to_string(&script).unwrap();
     let id_of = |name: &str| -> u32 {
+        // ACVP_TEST requests (not chains) carry the numeric command id.
+        if let Some(hex) = name.strip_prefix("0x") {
+            return u32::from_str_radix(hex, 16).unwrap();
+        }
         u32::from(match name {
             "CM_IMPORT" => CommandId::CM_IMPORT,
             "CM_DELETE" => CommandId::CM_DELETE,
@@ -1245,4 +1249,281 @@ fn test_acvp_replay_generated_chain_script() {
     }
     println!("replayed {sent} mailbox command(s) from {script}");
     assert!(sent > 0);
+}
+
+/// `hkdf_extract` then `hkdf_expand`, HMAC-SHA-384 and HMAC-SHA-512 (RFC 5869, one expand block).
+#[test]
+fn test_acvp_hkdf_extract_then_expand() {
+    let mut model = acvp_model();
+
+    macro_rules! reference {
+        ($d:ty, $salt:expr, $z:expr, $info:expr) => {{
+            let mut m = <Hmac<$d> as Mac>::new_from_slice($salt).unwrap();
+            m.update($z);
+            let prk = m.finalize().into_bytes();
+            let mut m = <Hmac<$d> as Mac>::new_from_slice(&prk).unwrap();
+            m.update($info);
+            m.update(&[1u8]);
+            m.finalize().into_bytes().to_vec()
+        }};
+    }
+
+    // The vectors' default salt is all zeros, 128 bytes long (one block); z and the fixed info vary.
+    for (z_len, info_len) in [(119usize, 16usize), (28, 60), (482, 16), (7, 1000)] {
+        let salt = vec![0u8; 128];
+        let z = data(z_len, 0x11);
+        let info = data(info_len, 0x12);
+        let got = ok(acvp_call(&mut model, ACVP_TARGET_HKDF, &[&384u32.to_le_bytes(), &salt, &z, &info]));
+        assert_eq!(got, reference!(Sha384, &salt[..48], &z, &info), "hkdf384 {z_len}/{info_len}");
+        let got = ok(acvp_call(&mut model, ACVP_TARGET_HKDF, &[&512u32.to_le_bytes(), &salt, &z, &info]));
+        assert_eq!(got, reference!(Sha512, &salt[..64], &z, &info), "hkdf512 {z_len}/{info_len}");
+    }
+
+    // A real (non-zero) salt up to one hash length.
+    let salt = data(20, 0x13);
+    let z = data(40, 0x14);
+    let info = data(33, 0x15);
+    let got = ok(acvp_call(&mut model, ACVP_TARGET_HKDF, &[&384u32.to_le_bytes(), &salt, &z, &info]));
+    assert_eq!(got, reference!(Sha384, &salt, &z, &info));
+
+    // A non-zero byte beyond the hash length cannot be represented by the driver: malformed request.
+    let mut salt = vec![0u8; 128];
+    salt[100] = 1;
+    let req = build_req(ACVP_TARGET_HKDF, &[&384u32.to_le_bytes(), &salt, &z, &info]);
+    assert!(model.mailbox_execute(u32::from(CommandId::ACVP_TEST), &req).is_err());
+    // An unknown hash size is malformed too.
+    let req = build_req(ACVP_TARGET_HKDF, &[&256u32.to_le_bytes(), &[0u8; 32], &z, &info]);
+    assert!(model.mailbox_execute(u32::from(CommandId::ACVP_TEST), &req).is_err());
+}
+
+/// `Aes::aes_256_gcm_decrypt` with external IV: valid decryptions return the plaintext, a changed tag, ciphertext
+/// or AAD is the verdict FALSE.
+#[test]
+fn test_acvp_aes_gcm_decrypt() {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let mut model = acvp_model();
+
+    for (pt_len, aad_len) in [(16usize, 0usize), (128, 0), (1538, 4097), (4096, 118), (4347, 8192)] {
+        let key = data(32, 0x21);
+        let iv = data(12, 0x22);
+        let pt = data(pt_len, 0x23);
+        let aad = data(aad_len, 0x24);
+        let sealed = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&iv), Payload { msg: &pt, aad: &aad })
+            .unwrap();
+        let (ct, tag) = sealed.split_at(pt_len);
+
+        let r = acvp_call(&mut model, ACVP_TARGET_AES_GCM_DECRYPT, &[&key, &iv, &aad, ct, tag]);
+        assert_eq!(r.result, ACVP_RESULT_OK, "pt {pt_len} aad {aad_len}");
+        assert_eq!(r.data, pt, "pt {pt_len} aad {aad_len}");
+
+        // Tag, ciphertext and AAD each fail the check.
+        let mut bad_tag = tag.to_vec();
+        bad_tag[3] ^= 0x40;
+        let r = acvp_call(&mut model, ACVP_TARGET_AES_GCM_DECRYPT, &[&key, &iv, &aad, ct, &bad_tag]);
+        assert_eq!(r.result, ACVP_RESULT_FALSE, "bad tag, pt {pt_len}");
+        let mut bad_ct = ct.to_vec();
+        bad_ct[0] ^= 1;
+        let r = acvp_call(&mut model, ACVP_TARGET_AES_GCM_DECRYPT, &[&key, &iv, &aad, &bad_ct, tag]);
+        assert_eq!(r.result, ACVP_RESULT_FALSE, "bad ct, pt {pt_len}");
+        if aad_len > 0 {
+            let mut bad_aad = aad.clone();
+            bad_aad[aad_len - 1] ^= 1;
+            let r = acvp_call(&mut model, ACVP_TARGET_AES_GCM_DECRYPT, &[&key, &iv, &bad_aad, ct, tag]);
+            assert_eq!(r.result, ACVP_RESULT_FALSE, "bad aad, pt {pt_len}");
+        }
+    }
+}
+
+/// `preconditioned_aes_encrypt` with the derived key replaced by the vector key: iv || ct || tag verifies under
+/// the vector key with the AAD, and the IV is fresh on every call.
+#[test]
+fn test_acvp_preconditioned_aes_encrypt() {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let mut model = acvp_model();
+
+    for (pt_len, aad_len) in [(16usize, 0usize), (3720, 4982), (7136, 0), (4144, 8192 - 2048)] {
+        let key = data(32, 0x31);
+        let pt = data(pt_len, 0x32);
+        let aad = data(aad_len, 0x33);
+        let out = ok(acvp_call(&mut model, ACVP_TARGET_PRECONDITIONED_AES_ENCRYPT, &[&key, &aad, &pt]));
+        assert_eq!(out.len(), 12 + pt_len + 16);
+        let got = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .decrypt(Nonce::from_slice(&out[..12]), Payload { msg: &out[12..], aad: &aad })
+            .expect("tag verifies under the vector key");
+        assert_eq!(got, pt, "pt {pt_len} aad {aad_len}");
+        let again = ok(acvp_call(&mut model, ACVP_TARGET_PRECONDITIONED_AES_ENCRYPT, &[&key, &aad, &pt]));
+        assert_ne!(&again[..12], &out[..12], "the TRNG IV differs between calls");
+    }
+}
+
+/// `spdm_gcm_init_common` through the real CM_AES_GCM_SPDM_ENCRYPT_INIT -> ENCRYPT_UPDATE -> ENCRYPT_FINAL chain,
+/// with the vector key stored by ACVP_TARGET_SPDM_SET_KEY and the used IV read back with ACVP_TARGET_SPDM_GET_IV.
+/// The ciphertext and tag verify under the vector key, that IV and the AAD; the key override is used once.
+#[test]
+fn test_acvp_spdm_gcm_init_chain() {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let mut model = acvp_model();
+    let call = |model: &mut DefaultHwModel, cmd: CommandId, payload: Vec<u8>| -> Vec<u8> {
+        let mut req = vec![0u8; 4];
+        req.extend_from_slice(&payload);
+        let id = u32::from(cmd);
+        let chk = calc_checksum(id, &req[4..]);
+        req[..4].copy_from_slice(&chk.to_le_bytes());
+        model.mailbox_execute(id, &req).unwrap().expect("response")
+    };
+
+    // CM_IMPORT of the SPDM major secret (HMAC usage, 48 bytes).
+    let mut imp = Vec::new();
+    imp.extend_from_slice(&1u32.to_le_bytes()); // CmKeyUsage::Hmac
+    imp.extend_from_slice(&48u32.to_le_bytes());
+    imp.extend_from_slice(&data(48, 0x51));
+    let import_resp = call(&mut model, CommandId::CM_IMPORT, imp);
+    assert_eq!(import_resp.len(), 136);
+    let cmk = import_resp[8..136].to_vec();
+
+    // One full chain: returns (iv, ciphertext, tag).
+    let run = |model: &mut DefaultHwModel, set_key: Option<&[u8]>, aad: &[u8], pt: &[u8]| {
+        if let Some(key) = set_key {
+            ok(acvp_call(model, ACVP_TARGET_SPDM_SET_KEY, &[key]));
+        }
+        let mut init = Vec::new();
+        init.extend_from_slice(&0x13u32.to_le_bytes()); // SPDM 1.3, little-endian counter
+        init.extend_from_slice(&5u64.to_le_bytes());
+        init.extend_from_slice(&cmk);
+        init.extend_from_slice(&(aad.len() as u32).to_le_bytes());
+        init.extend_from_slice(aad);
+        let init_resp = call(model, CommandId::CM_AES_GCM_SPDM_ENCRYPT_INIT, init);
+        assert_eq!(init_resp.len(), 136, "hdr(8) + context(128)");
+        let mut context = init_resp[8..136].to_vec();
+        let iv = ok(acvp_call(model, ACVP_TARGET_SPDM_GET_IV, &[]));
+        assert_eq!(iv.len(), 12);
+
+        let mut ct = Vec::new();
+        let chunks: Vec<&[u8]> = pt.chunks(4096).collect();
+        for chunk in &chunks[..chunks.len() - 1] {
+            let mut req = context.clone();
+            req.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            req.extend_from_slice(chunk);
+            let resp = call(model, CommandId::CM_AES_GCM_ENCRYPT_UPDATE, req);
+            context = resp[8..136].to_vec();
+            let n = u32::from_le_bytes(resp[136..140].try_into().unwrap()) as usize;
+            ct.extend_from_slice(&resp[140..140 + n]);
+        }
+        let last = chunks[chunks.len() - 1];
+        let mut req = context.clone();
+        req.extend_from_slice(&(last.len() as u32).to_le_bytes());
+        req.extend_from_slice(last);
+        let resp = call(model, CommandId::CM_AES_GCM_ENCRYPT_FINAL, req);
+        let tag = resp[8..24].to_vec();
+        let n = u32::from_le_bytes(resp[24..28].try_into().unwrap()) as usize;
+        ct.extend_from_slice(&resp[28..28 + n]);
+        (iv, ct, tag)
+    };
+
+    let key = data(32, 0x52);
+    for (pt_len, aad_len) in [(16usize, 0usize), (904, 300), (7648, 4096)] {
+        let pt = data(pt_len, 0x53);
+        let aad = data(aad_len, 0x54);
+        let (iv, ct, tag) = run(&mut model, Some(&key), &aad, &pt);
+        assert_eq!(ct.len(), pt_len);
+        let mut sealed = ct.clone();
+        sealed.extend_from_slice(&tag);
+        let got = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .decrypt(Nonce::from_slice(&iv), Payload { msg: &sealed, aad: &aad })
+            .expect("tag verifies under the vector key and the reported IV");
+        assert_eq!(got, pt, "pt {pt_len} aad {aad_len}");
+    }
+
+    // The override is consumed by one INIT: without a new SET_KEY the derived key is used, and the vector
+    // key no longer decrypts. The IV is the derived one again (deterministic for the same secret and counter).
+    let pt = data(64, 0x55);
+    let (iv_a, ct, tag) = run(&mut model, Some(&key), &[], &pt);
+    let (iv_b, ct_b, tag_b) = run(&mut model, None, &[], &pt);
+    assert_eq!(iv_a, iv_b, "same CMK, version and counter give the same derived IV");
+    assert_ne!(ct, ct_b, "the second run used the derived key");
+    let mut sealed = ct_b.clone();
+    sealed.extend_from_slice(&tag_b);
+    assert!(Aes256Gcm::new_from_slice(&key)
+        .unwrap()
+        .decrypt(Nonce::from_slice(&iv_b), sealed.as_slice())
+        .is_err());
+    let _ = tag;
+    // GET_IV answers once per INIT: a second call has no recorded IV and fails as a malformed request.
+    assert!(model
+        .mailbox_execute(u32::from(CommandId::ACVP_TEST), &build_req(ACVP_TARGET_SPDM_GET_IV, &[]))
+        .is_err());
+    call(&mut model, CommandId::CM_DELETE, cmk);
+}
+
+/// Requests larger than the 16 KiB mailbox go through the staging buffer: AAD and ciphertext are written in
+/// pieces, then one request names the staged lengths. The largest vector (8192 + 8192 bytes) decrypts, a bad
+/// tag is the verdict FALSE, and out-of-range writes or lengths are malformed requests.
+#[test]
+fn test_acvp_staged_gcm_decrypt() {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let mut model = acvp_model();
+
+    let stage = |model: &mut DefaultHwModel, offset: usize, bytes: &[u8]| {
+        ok(acvp_call(model, ACVP_TARGET_STAGE_WRITE, &[&(offset as u32).to_le_bytes(), bytes]));
+    };
+
+    for (aad_len, ct_len) in [(8192usize, 8192usize), (4097, 1538), (0, 16), (8192, 4096)] {
+        let key = data(32, 0x61);
+        let iv = data(12, 0x62);
+        let pt = data(ct_len, 0x63);
+        let aad = data(aad_len, 0x64);
+        let sealed = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&iv), Payload { msg: &pt, aad: &aad })
+            .unwrap();
+        let (ct, tag) = sealed.split_at(ct_len);
+
+        // Stage the AAD from offset 0 and the ciphertext right behind it, in 5000-byte pieces.
+        let mut staged = aad.clone();
+        staged.extend_from_slice(ct);
+        for (i, piece) in staged.chunks(5000).enumerate() {
+            stage(&mut model, i * 5000, piece);
+        }
+        let lens = [(aad_len as u32).to_le_bytes(), (ct_len as u32).to_le_bytes()];
+        let r = acvp_call(
+            &mut model,
+            ACVP_TARGET_AES_GCM_DECRYPT_STAGED,
+            &[&key, &iv, tag, &lens[0], &lens[1]],
+        );
+        assert_eq!(r.result, ACVP_RESULT_OK, "aad {aad_len} ct {ct_len} err {:#x}", r.err_code);
+        assert_eq!(r.data, pt, "aad {aad_len} ct {ct_len}");
+
+        let mut bad_tag = tag.to_vec();
+        bad_tag[0] ^= 1;
+        let r = acvp_call(
+            &mut model,
+            ACVP_TARGET_AES_GCM_DECRYPT_STAGED,
+            &[&key, &iv, &bad_tag, &lens[0], &lens[1]],
+        );
+        assert_eq!(r.result, ACVP_RESULT_FALSE, "bad tag, aad {aad_len} ct {ct_len}");
+    }
+
+    // Malformed requests: lengths beyond the buffer, and a write past its end.
+    let big = (16u32 * 1024 + 1).to_le_bytes();
+    let zero = 0u32.to_le_bytes();
+    let req = build_req(
+        ACVP_TARGET_AES_GCM_DECRYPT_STAGED,
+        &[&data(32, 1), &data(12, 2), &data(16, 3), &zero, &big],
+    );
+    assert!(model.mailbox_execute(u32::from(CommandId::ACVP_TEST), &req).is_err());
+    let req = build_req(
+        ACVP_TARGET_STAGE_WRITE,
+        &[&(16u32 * 1024 - 4).to_le_bytes(), &data(8, 4)],
+    );
+    assert!(model.mailbox_execute(u32::from(CommandId::ACVP_TEST), &req).is_err());
+    // A write that ends exactly at the end of the buffer is fine.
+    stage(&mut model, 16 * 1024 - 8, &data(8, 5));
 }

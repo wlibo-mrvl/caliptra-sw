@@ -171,6 +171,10 @@ pub struct Drivers {
     /// MCU firmware metadata recorded during recovery.
     /// Queried by MCU ROM via GET_MCU_FW_SIZE during encrypted boot.
     pub mcu_fw_info: crate::get_mcu_fw_size::McuFwInfo,
+
+    /// [ACVP] Staging buffer for ACVP_TEST requests larger than the 16 KiB mailbox (see acvp/stage.rs).
+    #[cfg(feature = "acvp")]
+    pub acvp_stage: [u8; crate::acvp::STAGE_SIZE],
 }
 
 impl Drivers {
@@ -231,6 +235,8 @@ impl Drivers {
             ocp_lock_context,
             aes,
             mcu_fw_info: crate::get_mcu_fw_size::McuFwInfo::default(),
+            #[cfg(feature = "acvp")]
+            acvp_stage: [0; crate::acvp::STAGE_SIZE],
         })
     }
 

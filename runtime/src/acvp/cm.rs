@@ -83,3 +83,18 @@ pub(crate) fn ecdsa_verify(drivers: &mut Drivers, fields: &mut Fields) -> Calipt
         Err(_) => Ok(Outcome::False),
     }
 }
+
+/// Stores the vector key for the next `spdm_gcm_init_common` (see `ACVP_TARGET_SPDM_SET_KEY`). Fields: [key 32].
+pub(crate) fn spdm_set_key(drivers: &mut Drivers, fields: &mut Fields) -> CaliptraResult<Outcome> {
+    let key: [u8; 32] = read_array(fields.next()?)?;
+    drivers
+        .cryptographic_mailbox
+        .acvp_set_spdm_key(transmute!(key));
+    Ok(Outcome::Data(0))
+}
+
+/// Returns the IV the last `spdm_gcm_init_common` call used (12 bytes).
+pub(crate) fn spdm_get_iv(drivers: &mut Drivers, out: &mut [u8]) -> CaliptraResult<Outcome> {
+    let iv = drivers.cryptographic_mailbox.acvp_take_spdm_iv()?;
+    super::emit(out, iv.as_bytes())
+}

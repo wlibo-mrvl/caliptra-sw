@@ -30,6 +30,9 @@ mod ports;
 mod verify;
 mod pqc;
 mod sha;
+mod stage;
+
+pub(crate) use stage::STAGE_SIZE;
 
 /// What a target handler produced.
 pub(crate) enum Outcome {
@@ -156,6 +159,13 @@ fn dispatch(
         ACVP_TARGET_AES_CMAC => aes::aes_cmac(drivers, fields, out),
         ACVP_TARGET_CMAC_KDF => kdf::cmac_kdf_target(drivers, fields, out),
         ACVP_TARGET_HMAC_KDF => kdf::hmac_kdf_target(drivers, fields, out),
+        ACVP_TARGET_HKDF => kdf::hkdf_target(drivers, fields, out),
+        ACVP_TARGET_AES_GCM_DECRYPT => aes::aes_gcm_decrypt(drivers, fields, out),
+        ACVP_TARGET_AES_GCM_DECRYPT_STAGED => aes::aes_gcm_decrypt_staged(drivers, fields, out),
+        ACVP_TARGET_STAGE_WRITE => stage::write(drivers, fields),
+        ACVP_TARGET_PRECONDITIONED_AES_ENCRYPT => {
+            aes::preconditioned_aes_encrypt_target(drivers, fields, out)
+        }
         ACVP_TARGET_LMS_VERIFY => pqc::lms_verify(drivers, fields, out),
         ACVP_TARGET_MLDSA_VERIFY_VAR => pqc::mldsa_verify_var(drivers, fields, out),
         ACVP_TARGET_MLDSA_VERIFY_MSG => pqc::mldsa_verify_msg(drivers, fields, out),
@@ -173,6 +183,8 @@ fn dispatch(
         }
         ACVP_TARGET_PORT_DERIVE_KEY_PAIR => ports::derive_key_pair(drivers, fields, out),
         ACVP_TARGET_CM_ECDSA_VERIFY => cm::ecdsa_verify(drivers, fields),
+        ACVP_TARGET_SPDM_SET_KEY => cm::spdm_set_key(drivers, fields),
+        ACVP_TARGET_SPDM_GET_IV => cm::spdm_get_iv(drivers, out),
         ACVP_TARGET_ATTESTED_ECC_CSR | ACVP_TARGET_RT_ALIAS_ECC_CSR => csr::sign(drivers, target, fields, out),
         ACVP_TARGET_HEADER_VENDOR_ECC | ACVP_TARGET_HEADER_OWNER_ECC => {
             verify::header_ecc(drivers, target, fields)

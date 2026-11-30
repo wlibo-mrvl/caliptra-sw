@@ -33,6 +33,9 @@ pub const ACVP_RESULT_ERROR: u32 = 2;
 /// Target ids for `CommandId::ACVP_TEST`. Mirrored in the tester framework
 /// (`Cptra_ACVP/TestData/acvp_targets.py`).
 pub const ACVP_TARGET_PING: u32 = 0x0000;
+/// Copies data into the 16 KiB staging buffer (`runtime/src/acvp/stage.rs`) for requests that do not fit one
+/// mailbox request. Fields: [offset u32][data]. The buffer keeps its contents until it is written again.
+pub const ACVP_TARGET_STAGE_WRITE: u32 = 0x0001;
 // SHA-256 family. Fields: [msg] unless noted.
 pub const ACVP_TARGET_SHA256_DIGEST: u32 = 0x0100;
 /// Fields: [chunk_size u32][msg]. Streams `msg` through `digest_init`/`update`/`finalize`.
@@ -142,6 +145,27 @@ pub const ACVP_TARGET_LMS_OWNER_METADATA: u32 = 0x0853;
 /// `validate_debug_unlock_token` (`acvp` patch: hashes the lab's message of its own length, PK-hash comparison and
 /// ML-DSA leg compiled out). Fields: [qx 48][qy 48][r 48][s 48][message]. Result OK = valid, FALSE = invalid.
 pub const ACVP_TARGET_DEBUG_UNLOCK_TOKEN: u32 = 0x0840;
+/// `hkdf_extract` followed by `hkdf_expand` (RFC 5869), the driver functions called as they are, with HMAC-SHA-384 or
+/// HMAC-SHA-512. Fields: [hash u32 (384 or 512)][salt][ikm][info]. Returns the single expand block (48 resp. 64 bytes).
+/// The driver takes a salt of at most one hash length; a longer salt must be zero beyond it (a default salt is all
+/// zeros, which HMAC pads to the same key), anything else is a malformed request.
+pub const ACVP_TARGET_HKDF: u32 = 0x0870;
+/// `Aes::aes_256_gcm_decrypt` (the function `AesGcm::decrypt` forwards to) with a raw key.
+/// Fields: [key 32][iv 12][aad][ciphertext][tag 16]. Result OK = plaintext returned, FALSE = tag mismatch.
+pub const ACVP_TARGET_AES_GCM_DECRYPT: u32 = 0x0720;
+/// As `ACVP_TARGET_AES_GCM_DECRYPT`, with the AAD and the ciphertext read from the staging buffer (AAD at offset 0,
+/// the ciphertext right behind it). Fields: [key 32][iv 12][tag 16][aad_len u32][ct_len u32].
+pub const ACVP_TARGET_AES_GCM_DECRYPT_STAGED: u32 = 0x0721;
+/// `preconditioned_aes_encrypt` (drivers/src/preconditioned_aes.rs). An `acvp` build uses the caller's `AesKey::Array`
+/// key in place of the key it derives (the salt and the HMAC-KDF still run, the IV is drawn from the TRNG as in
+/// production). Fields: [key 32][aad][plaintext]. Returns iv(12) || ciphertext || tag(16).
+pub const ACVP_TARGET_PRECONDITIONED_AES_ENCRYPT: u32 = 0x0730;
+/// `spdm_gcm_init_common` is tested through the real CM_AES_GCM_SPDM_ENCRYPT_INIT / CM_AES_GCM_ENCRYPT_UPDATE /
+/// CM_AES_GCM_ENCRYPT_FINAL chain. These two targets bracket the INIT call: SET_KEY stores the vector key, which the
+/// next `spdm_gcm_init_common` uses instead of the key it derives from the CMK (the derived IV is kept);
+/// GET_IV returns the IV that call used. Fields (SET_KEY): [key 32]. GET_IV: no fields, returns 12 bytes.
+pub const ACVP_TARGET_SPDM_SET_KEY: u32 = 0x0740;
+pub const ACVP_TARGET_SPDM_GET_IV: u32 = 0x0741;
 /// Mailbox size in bytes when subsystem mode is enabled.
 pub const SUBSYSTEM_MAILBOX_SIZE_LIMIT: usize = 16 * 1024;
 /// Mailbox size in bytes when passive mode is enabled.

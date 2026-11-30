@@ -59,7 +59,7 @@ pub(crate) fn derive_stable_key(
 /// A salt of up to one block (a vector gives a block-sized, all-zero "default" salt). The driver takes
 /// keys of at most `max` bytes; HMAC zero-pads a short key to the block size, so trailing zero bytes
 /// beyond `max` do not change the result and are accepted, anything else is not.
-fn salt_up_to<const N: usize>(salt: &[u8]) -> CaliptraResult<[u8; N]> {
+pub(super) fn salt_up_to<const N: usize>(salt: &[u8]) -> CaliptraResult<[u8; N]> {
     let mut padded = [0u8; N];
     for (i, b) in salt.iter().enumerate() {
         // SAFETY: `b` is a reference into the request field; a byte read is always aligned.
