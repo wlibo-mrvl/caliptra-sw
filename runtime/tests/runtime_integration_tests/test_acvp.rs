@@ -1527,3 +1527,167 @@ fn test_acvp_staged_gcm_decrypt() {
     // A write that ends exactly at the end of the buffer is fine.
     stage(&mut model, 16 * 1024 - 8, &data(8, 5));
 }
+
+/// The ECDSA384_SIGNATURE_VERIFY mailbox command as the MCU runtime app uses it: SHA-384 of the message, then the
+/// command's handler. Valid signatures verify; a changed r, s, message or a zero r / s is the verdict FALSE, and the
+/// answer always agrees with the driver-level `ecdsa384_verify` target.
+#[test]
+fn test_acvp_mbox_ecdsa384_verify() {
+    use p384::ecdsa::signature::hazmat::PrehashSigner;
+    use p384::ecdsa::{Signature, SigningKey};
+    let mut model = acvp_model();
+    let sk_bytes: [u8; 48] = core::array::from_fn(|i| (i as u8) + 9);
+    let sk = SigningKey::from_slice(&sk_bytes).unwrap();
+    let point = sk.verifying_key().to_encoded_point(false);
+    let (qx, qy) = (point.x().unwrap().to_vec(), point.y().unwrap().to_vec());
+    for len in [1usize, 48, 128, 1000] {
+        let msg = data(len, 4);
+        let sig: Signature = sk.sign_prehash(&Sha384::digest(&msg)).unwrap();
+        let (r, s) = (sig.r().to_bytes().to_vec(), sig.s().to_bytes().to_vec());
+        let mut bad_r = r.clone();
+        bad_r[47] ^= 1;
+        let mut bad_s = s.clone();
+        bad_s[0] ^= 0x80;
+        let mut bad_msg = msg.clone();
+        bad_msg[0] ^= 1;
+        let cases: [(&str, &[u8], &[u8], &[u8], bool); 6] = [
+            ("valid", &r, &s, &msg, true),
+            ("wrong r", &bad_r, &s, &msg, false),
+            ("wrong s", &r, &bad_s, &msg, false),
+            ("wrong message", &r, &s, &bad_msg, false),
+            ("zero r", &[0u8; 48], &s, &msg, false),
+            ("zero s", &r, &[0u8; 48], &msg, false),
+        ];
+        for (name, r, s, m, expect) in cases {
+            let fields: [&[u8]; 5] = [&qx, &qy, r, s, m];
+            let via_mailbox = verdict(&acvp_call(&mut model, ACVP_TARGET_MBOX_ECDSA384_VERIFY, &fields));
+            let via_driver = verdict(&acvp_call(&mut model, ACVP_TARGET_ECDSA384_VERIFY, &fields));
+            assert_eq!(via_mailbox, expect, "{name} len {len}");
+            assert_eq!(via_mailbox, via_driver, "{name} len {len}: mailbox handler and driver agree");
+        }
+    }
+}
+
+/// The SPDM key-schedule HKDF as the MCU runtime app drives it (`generate_handshake_keys`, `generate_data_keys`):
+/// CM_IMPORT of the input key material and of the salt (HMAC usage), CM_HKDF_EXTRACT (SHA-384), CM_HKDF_EXPAND with
+/// HMAC usage and 48 bytes out. An `acvp` build returns the expanded key in plaintext in the response's CMK field.
+#[test]
+fn test_acvp_cm_hkdf_chain_returns_the_key() {
+    let mut model = acvp_model();
+    let call = |model: &mut DefaultHwModel, cmd: CommandId, payload: Vec<u8>| -> Vec<u8> {
+        let mut req = vec![0u8; 4];
+        req.extend_from_slice(&payload);
+        let id = u32::from(cmd);
+        let chk = calc_checksum(id, &req[4..]);
+        req[..4].copy_from_slice(&chk.to_le_bytes());
+        model.mailbox_execute(id, &req).unwrap().expect("response")
+    };
+    let import = |model: &mut DefaultHwModel, key: &[u8]| -> Vec<u8> {
+        let mut imp = Vec::new();
+        imp.extend_from_slice(&1u32.to_le_bytes()); // CmKeyUsage::Hmac
+        imp.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        imp.extend_from_slice(key);
+        let resp = call(model, CommandId::CM_IMPORT, imp);
+        assert_eq!(resp.len(), 136);
+        resp[8..136].to_vec()
+    };
+
+    for (z_seed, salt_is_zero, info_len) in [(1u8, true, 16 + 48 + 16usize), (2, true, 16), (3, false, 100)] {
+        let z = data(48, z_seed);
+        let salt = if salt_is_zero { vec![0u8; 48] } else { data(48, 0x77) };
+        let info = data(info_len, 0x33);
+        let ikm_cmk = import(&mut model, &z);
+        let salt_cmk = import(&mut model, &salt);
+
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&1u32.to_le_bytes()); // SHA-384
+        ext.extend_from_slice(&salt_cmk);
+        ext.extend_from_slice(&ikm_cmk);
+        let ext_resp = call(&mut model, CommandId::CM_HKDF_EXTRACT, ext);
+        assert_eq!(ext_resp.len(), 136);
+        let prk_cmk = ext_resp[8..136].to_vec();
+
+        let mut exp = prk_cmk.clone();
+        exp.extend_from_slice(&1u32.to_le_bytes()); // SHA-384
+        exp.extend_from_slice(&1u32.to_le_bytes()); // CmKeyUsage::Hmac
+        exp.extend_from_slice(&48u32.to_le_bytes()); // key size
+        exp.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        exp.extend_from_slice(&info);
+        while exp.len() % 4 != 0 {
+            exp.push(0);
+        }
+        let exp_resp = call(&mut model, CommandId::CM_HKDF_EXPAND, exp);
+        assert_eq!(exp_resp.len(), 136, "hdr(8) + okm(128)");
+        let okm = &exp_resp[8..8 + 48];
+        assert!(exp_resp[8 + 48..].iter().all(|b| *b == 0), "the rest of the CMK field is zero");
+
+        // RFC 5869 with SHA-384: PRK = HMAC(salt, z); OKM = HMAC(PRK, info || 0x01).
+        let mut m = <Hmac<Sha384> as Mac>::new_from_slice(&salt).unwrap();
+        m.update(&z);
+        let prk = m.finalize().into_bytes();
+        let mut m = <Hmac<Sha384> as Mac>::new_from_slice(&prk).unwrap();
+        m.update(&info);
+        m.update(&[1u8]);
+        assert_eq!(okm, &m.finalize().into_bytes()[..], "z seed {z_seed} info {info_len}");
+    }
+}
+
+/// The MCU runtime app's DPE signing path through the Caliptra mailbox: DeriveContext with EXPORT_CDI (the default
+/// context is kept with RETAIN_PARENT_CONTEXT so the next export works), SIGN_WITH_EXPORTED_ECDSA over a SHA-384
+/// digest, REVOKE_EXPORTED_CDI_HANDLE. The returned public key verifies the signature and is the same for every
+/// export, as the sigGen grading expects of one key pair per test group.
+#[test]
+fn test_acvp_dpe_export_sign_chain() {
+    use crate::common::execute_dpe_cmd_raw;
+    use caliptra_dpe::commands::{Command, DeriveContextCmd, DeriveContextFlags};
+    use caliptra_runtime::CaliptraDpeProfile;
+    use p384::ecdsa::signature::hazmat::PrehashVerifier;
+    use p384::ecdsa::{Signature, VerifyingKey};
+    let mut model = acvp_model();
+    let call = |model: &mut DefaultHwModel, cmd: CommandId, payload: Vec<u8>| -> Vec<u8> {
+        let mut req = vec![0u8; 4];
+        req.extend_from_slice(&payload);
+        let id = u32::from(cmd);
+        let chk = calc_checksum(id, &req[4..]);
+        req[..4].copy_from_slice(&chk.to_le_bytes());
+        model.mailbox_execute(id, &req).unwrap().expect("response")
+    };
+    let derive = DeriveContextCmd {
+        flags: DeriveContextFlags::EXPORT_CDI
+            | DeriveContextFlags::CREATE_CERTIFICATE
+            | DeriveContextFlags::RETAIN_PARENT_CONTEXT,
+        ..Default::default()
+    };
+    let mut first_key: Option<Vec<u8>> = None;
+    for i in 0..4u8 {
+        let resp = execute_dpe_cmd_raw(&mut model, CaliptraDpeProfile::Ecc384, &mut Command::from(&derive), None)
+            .expect("DeriveContext with EXPORT_CDI");
+        let d = &resp.data[..resp.data_size as usize];
+        assert_eq!(u32::from_le_bytes(d[4..8].try_into().unwrap()), 0, "DPE status, export {i}");
+        // DPE response: hdr(12) + handle(16) + parent_handle(16) + exported_cdi(32) + cert_size(4) + cert
+        let cdi = d[44..76].to_vec();
+
+        let msg = data(128, 0x70 + i);
+        let digest = Sha384::digest(&msg);
+        let mut sign = cdi.clone();
+        sign.extend_from_slice(&digest);
+        let sresp = call(&mut model, CommandId::SIGN_WITH_EXPORTED_ECDSA, sign);
+        assert_eq!(sresp.len(), 8 + 4 * 48, "hdr + derived_pubkey_x/y + signature_r/s");
+        let (qx, qy) = (&sresp[8..56], &sresp[56..104]);
+        let mut sec1 = vec![0x04u8];
+        sec1.extend_from_slice(qx);
+        sec1.extend_from_slice(qy);
+        let vk = VerifyingKey::from_sec1_bytes(&sec1).expect("a valid public key");
+        let sig = Signature::from_scalars(
+            <[u8; 48]>::try_from(&sresp[104..152]).unwrap(),
+            <[u8; 48]>::try_from(&sresp[152..200]).unwrap(),
+        )
+        .unwrap();
+        vk.verify_prehash(&digest, &sig).expect("signature verifies under the returned key");
+        match &first_key {
+            None => first_key = Some(sec1),
+            Some(k) => assert_eq!(k, &sec1, "same key for every export"),
+        }
+        call(&mut model, CommandId::REVOKE_EXPORTED_CDI_HANDLE, cdi);
+    }
+}

@@ -172,6 +172,7 @@ fn dispatch(
         ACVP_TARGET_MLDSA_VERIFY_MU => pqc::mldsa_verify_mu(drivers, fields, out),
         ACVP_TARGET_ECDSA384_VERIFY => ecdsa::ecdsa384_verify(drivers, fields, out),
         ACVP_TARGET_ECDSA384_SIGN => ecdsa::ecdsa384_sign(drivers, fields, out),
+        ACVP_TARGET_MBOX_ECDSA384_VERIFY => ecdsa::mbox_ecdsa384_verify(drivers, fields, out),
         ACVP_TARGET_CM_ENCRYPT_CMK
         | ACVP_TARGET_CM_ENCRYPT_AES_CONTEXT
         | ACVP_TARGET_CM_ENCRYPT_AES_GCM_CONTEXT

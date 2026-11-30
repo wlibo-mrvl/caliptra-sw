@@ -81,6 +81,11 @@ pub const ACVP_TARGET_ECDSA384_VERIFY: u32 = 0x0600;
 /// Fields: [variant u32 (0 = ecdsa384_sign, 1 = ecdsa384_sign_and_verify, 2 = DPE sign_ec)][seed 48][msg]. Derives a
 /// key pair from the seed into a key-vault slot, signs, erases the slot; returns qx || qy || r || s.
 pub const ACVP_TARGET_ECDSA384_SIGN: u32 = 0x0601;
+/// The ECDSA384_SIGNATURE_VERIFY mailbox command as the MCU runtime app uses it (`verify_hybrid_message_parts`, ECC leg):
+/// the message is hashed with SHA-384 on the SHA engine (what CM_SHA does), then the command's own handler
+/// `EcdsaVerifyCmd::execute` verifies the signature over that digest. Fields: [qx 48][qy 48][r 48][s 48][message].
+/// Result OK = valid, FALSE = invalid (the mailbox command itself would fail with RUNTIME_ECDSA_VERIFY_FAILED).
+pub const ACVP_TARGET_MBOX_ECDSA384_VERIFY: u32 = 0x0602;
 /// Cryptographic-mailbox encrypt targets. Fields: [key 32][plaintext]. The key is installed as the
 /// KEK (cmk) or the context key (the rest), the private encrypt function is called, and the
 /// response data is iv(12) || ciphertext || tag(16). The IV is chosen by the device.

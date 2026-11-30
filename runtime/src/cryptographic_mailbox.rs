@@ -2171,11 +2171,22 @@ impl Commands {
 
         let resp = mutrefbytes::<CmHkdfExpandResp>(resp)?;
         resp.hdr = MailboxRespHeader::default();
-        resp.okm = transmute!(drivers.cryptographic_mailbox.encrypt_cmk(
-            &mut drivers.aes,
-            &mut drivers.trng,
-            &unencrypted_cmk,
-        )?);
+        // [ACVP patch] In an `acvp` build the derived key is returned in plaintext (first `key_size`
+        // bytes of `okm`, rest zero) instead of being sealed into a CMK, so the HKDF output can be
+        // checked against the lab's vectors. Production builds seal it as below.
+        #[cfg(feature = "acvp")]
+        {
+            resp.okm = MailboxCmk([0u8; CMK_SIZE_BYTES]);
+            resp.okm.0[..key_size].copy_from_slice(&unencrypted_cmk.key_material[..key_size]);
+        }
+        #[cfg(not(feature = "acvp"))]
+        {
+            resp.okm = transmute!(drivers.cryptographic_mailbox.encrypt_cmk(
+                &mut drivers.aes,
+                &mut drivers.trng,
+                &unencrypted_cmk,
+            )?);
+        }
         Ok(core::mem::size_of::<CmHkdfExpandResp>())
     }
 

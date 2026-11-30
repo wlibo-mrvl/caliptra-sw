@@ -10,12 +10,15 @@ use caliptra_dpe_crypto::{
     PubKey, SignData, Signature,
 };
 use caliptra_common::crypto::Crypto;
+use caliptra_common::verify::EcdsaVerifyCmd;
 use caliptra_common::keyids::KEY_ID_TMP;
 use caliptra_drivers::{
     Array4x12, Ecc384PrivKeyOut, Ecc384PubKey, Ecc384Result, Ecc384Seed, Ecc384Signature, KeyUsage,
     KeyWriteArgs,
 };
+use caliptra_api::mailbox::EcdsaVerifyReq;
 use caliptra_error::{CaliptraError, CaliptraResult};
+use zerocopy::IntoBytes;
 
 fn scalar(bytes: &[u8]) -> CaliptraResult<Array4x12> {
     Ok(Array4x12::from(read_array::<48>(bytes)?))
@@ -49,6 +52,40 @@ pub(crate) fn ecdsa384_verify(
     ) {
         Ok(Ecc384Result::Success) => Ok(Outcome::Data(0)),
         Ok(_) => Ok(Outcome::False),
+        // A public key that is not on the curve (or other bad operands) is an invalid signature.
+        Err(_) => Ok(Outcome::False),
+    }
+}
+
+/// The ECDSA384_SIGNATURE_VERIFY mailbox command: SHA-384 of the message on the SHA engine (the `CM_SHA` hash), then the
+/// command's handler (`EcdsaVerifyCmd::execute`, called by the dispatcher in `lib.rs`) on a request built from the
+/// vector. The handler fails the command for a signature that does not verify; here that is the verdict FALSE.
+pub(crate) fn mbox_ecdsa384_verify(
+    drivers: &mut Drivers,
+    fields: &mut Fields,
+    _out: &mut [u8],
+) -> CaliptraResult<Outcome> {
+    let qx: [u8; 48] = read_array(fields.next()?)?;
+    let qy: [u8; 48] = read_array(fields.next()?)?;
+    let r: [u8; 48] = read_array(fields.next()?)?;
+    let s: [u8; 48] = read_array(fields.next()?)?;
+    let msg = fields.next()?;
+    // As in `ecdsa384_verify`: a zero r or s can never be valid, and is not sent to the engine.
+    if r == [0u8; 48] || s == [0u8; 48] {
+        return Ok(Outcome::False);
+    }
+    let digest = drivers.sha2_512_384.sha384_digest(msg)?;
+    let req = EcdsaVerifyReq {
+        hdr: caliptra_api::mailbox::MailboxReqHeader::default(),
+        pub_key_x: qx,
+        pub_key_y: qy,
+        signature_r: r,
+        signature_s: s,
+        hash: <[u8; 48]>::from(digest),
+    };
+    match EcdsaVerifyCmd::execute(&mut drivers.ecc384, req.as_bytes()) {
+        Ok(_) => Ok(Outcome::Data(0)),
+        Err(e) if e == CaliptraError::RUNTIME_ECDSA_VERIFY_FAILED => Ok(Outcome::False),
         // A public key that is not on the curve (or other bad operands) is an invalid signature.
         Err(_) => Ok(Outcome::False),
     }
