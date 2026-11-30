@@ -4,7 +4,7 @@
 
 use super::{emit, invalid, Fields, Outcome};
 use crate::Drivers;
-use caliptra_drivers::{AesDmaMode, AxiAddr, DmaRecovery, Sha256Alg, Sha256DigestOp};
+use caliptra_drivers::{AesDmaMode, AxiAddr, DmaRecovery, PcrId, Sha256Alg, Sha256DigestOp};
 use caliptra_error::CaliptraResult;
 
 const SHA256_BLOCK_BYTES: usize = 64;
@@ -129,3 +129,28 @@ pub(crate) fn sha384_image(
     )?;
     emit(out, &<[u8; 48]>::from(digest))
 }
+
+/// `pcr_extend` through the production path (`PcrBank::extend_pcr` -> `Sha2_512_384::pcr_extend`). The lab's message cannot be
+/// loaded into a PCR, so an `acvp` build takes the first 48 bytes from the request in place of the PCR retrieved from the
+/// vault (see the `[ACVP patch]` in `pcr_extend`); the digest then stays in the SHA engine instead of going back to a PCR.
+/// Fields: [prefix 48][data] (the vector message is prefix || data). Returns SHA-384(prefix || data).
+pub(crate) fn pcr_extend(
+    drivers: &mut Drivers,
+    fields: &mut Fields,
+    out: &mut [u8],
+) -> CaliptraResult<Outcome> {
+    let prefix: [u8; 48] = super::read_array(fields.next()?)?;
+    let data = fields.next()?;
+    drivers.sha2_512_384.acvp_set_pcr_prefix(prefix);
+    let result = drivers
+        .pcr_bank
+        .extend_pcr(PcrId::PcrId0, &mut drivers.sha2_512_384, data);
+    // A failed call must not leave the prefix behind for the next (production) pcr_extend.
+    if result.is_err() {
+        drivers.sha2_512_384.acvp_clear_pcr_prefix();
+    }
+    result?;
+    let digest = drivers.sha2_512_384.sha384_read_digest();
+    emit(out, &<[u8; 48]>::from(digest))
+}
+

@@ -46,12 +46,32 @@ pub type Sha384Digest<'a> = &'a mut Array4x12;
 
 pub struct Sha2_512_384 {
     sha512: Sha512Reg,
+    /// [ACVP patch] The first 48 bytes of the lab's message for the next `pcr_extend`, set by the ACVP_TEST target.
+    #[cfg(feature = "acvp")]
+    acvp_pcr_prefix: Option<[u8; SHA384_HASH_SIZE]>,
 }
 
 impl Sha2_512_384 {
     pub fn new(sha512: Sha512Reg) -> Self {
-        Self { sha512 }
+        Self {
+            sha512,
+            #[cfg(feature = "acvp")]
+            acvp_pcr_prefix: None,
+        }
     }
+
+    /// [ACVP] Drops a prefix that no `pcr_extend` consumed.
+    #[cfg(feature = "acvp")]
+    pub fn acvp_clear_pcr_prefix(&mut self) {
+        self.acvp_pcr_prefix = None;
+    }
+
+    /// [ACVP] Sets the 48 bytes the next `pcr_extend` uses in place of the PCR it would retrieve from the PCR vault.
+    #[cfg(feature = "acvp")]
+    pub fn acvp_set_pcr_prefix(&mut self, prefix: [u8; SHA384_HASH_SIZE]) {
+        self.acvp_pcr_prefix = Some(prefix);
+    }
+
     /// Initialize multi step digest operation
     ///
     /// # Returns
@@ -273,13 +293,31 @@ impl Sha2_512_384 {
             return Err(CaliptraError::DRIVER_SHA2_512_384_MAX_DATA_ERR);
         }
 
+        // [ACVP patch] An `acvp` build can supply the first SHA384_HASH_SIZE bytes itself (the lab's message cannot be
+        // loaded into a PCR). The PCR retrieval and the write-back to the PCR are then skipped, the digest stays in the
+        // SHA engine's digest registers, and everything below runs as in production.
+        #[cfg(feature = "acvp")]
+        let acvp_prefix = self.acvp_pcr_prefix.take();
+        #[cfg(feature = "acvp")]
+        let retrieve = acvp_prefix.is_none();
+        #[cfg(not(feature = "acvp"))]
+        let retrieve = true;
+
         // Wait on the PCR to be retrieved from the PCR vault.
-        self.retrieve_pcr(id)?;
+        if retrieve {
+            self.retrieve_pcr(id)?;
+        }
 
         // Prepare the data block; first SHA384_HASH_SIZE bytes are not filled
         // to account for the PCR retrieved. The retrieved PCR is unaffected as
         // writing to the first SHA384_HASH_SIZE bytes is skipped by the hardware.
         let mut block = [0u8; SHA512_BLOCK_BYTE_SIZE];
+        #[cfg(feature = "acvp")]
+        if let Some(prefix) = acvp_prefix {
+            for (dst, src) in block.iter_mut().zip(prefix.iter()) {
+                *dst = *src;
+            }
+        }
 
         // PANIC-FREE: Following check optimizes the out of bounds
         // panic in copy_from_slice

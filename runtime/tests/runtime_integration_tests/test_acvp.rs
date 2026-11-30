@@ -1691,3 +1691,44 @@ fn test_acvp_dpe_export_sign_chain() {
         call(&mut model, CommandId::REVOKE_EXPORTED_CDI_HANDLE, cdi);
     }
 }
+
+/// `pcr_extend` with the first 48 bytes taken from the request: the digest is SHA-384(prefix || data) for every data length that
+/// fits one block, and a longer one is a driver error. The PCRs are not touched, and the production EXTEND_PCR command still
+/// retrieves and updates its PCR afterwards (no prefix is left behind, also after a failed call).
+#[test]
+fn test_acvp_pcr_extend_with_request_prefix() {
+    let mut model = acvp_model();
+    for data_len in [0usize, 1, 20, 73, 79] {
+        let prefix = data(48, 0x41);
+        let d = data(data_len, 0x42);
+        let got = ok(acvp_call(&mut model, ACVP_TARGET_PCR_EXTEND, &[&prefix, &d]));
+        let mut m = prefix.clone();
+        m.extend_from_slice(&d);
+        assert_eq!(got, Sha384::digest(&m).to_vec(), "data length {data_len}");
+    }
+    // One byte too many for a single block.
+    let r = acvp_call(&mut model, ACVP_TARGET_PCR_EXTEND, &[&data(48, 1), &data(80, 2)]);
+    assert_eq!(r.result, ACVP_RESULT_ERROR);
+
+    let call = |model: &mut DefaultHwModel, cmd: CommandId, payload: Vec<u8>| -> Vec<u8> {
+        let mut req = vec![0u8; 4];
+        req.extend_from_slice(&payload);
+        let id = u32::from(cmd);
+        let chk = calc_checksum(id, &req[4..]);
+        req[..4].copy_from_slice(&chk.to_le_bytes());
+        model.mailbox_execute(id, &req).unwrap().expect("response")
+    };
+    let pcr4 = |model: &mut DefaultHwModel| -> Vec<u8> {
+        use zerocopy::FromBytes;
+        let quote = call(model, CommandId::QUOTE_PCRS_ECC384, vec![0u8; 32]);
+        QuotePcrsEcc384Resp::read_from_bytes(quote.as_slice()).unwrap().pcrs[4].to_vec()
+    };
+    assert_eq!(pcr4(&mut model), vec![0u8; 48], "the ACVP calls did not touch the PCRs");
+    let ext = data(48, 0x55);
+    let mut req = 4u32.to_le_bytes().to_vec(); // pcr_idx
+    req.extend_from_slice(&ext);
+    call(&mut model, CommandId::EXTEND_PCR, req);
+    let mut m = vec![0u8; 48];
+    m.extend_from_slice(&ext);
+    assert_eq!(pcr4(&mut model), Sha384::digest(&m).to_vec(), "EXTEND_PCR still extends the PCR");
+}

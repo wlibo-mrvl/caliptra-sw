@@ -50,6 +50,10 @@ pub const ACVP_TARGET_SHA512_DIGEST: u32 = 0x0111;
 /// Fields: [axi_addr_lo u32][axi_addr_hi u32][len u32]. Hashes `len` bytes at the AXI address with
 /// `DmaRecovery::sha384_image` (the DMA streams the bytes into the SHA accelerator); returns 48 bytes.
 pub const ACVP_TARGET_SHA384_IMAGE: u32 = 0x0112;
+/// `pcr_extend` (via `PcrBank::extend_pcr`) with the first 48 bytes taken from the request instead of the PCR vault: an `acvp`
+/// build of `Sha2_512_384::pcr_extend` skips the PCR retrieval and the write-back. Fields: [prefix 48][data].
+/// Returns SHA-384(prefix || data); the data must be at most 79 bytes (one block).
+pub const ACVP_TARGET_PCR_EXTEND: u32 = 0x0113;
 // HMAC. Fields: [mode u32 (384 or 512)][key (48 or 64 bytes)][msg].
 pub const ACVP_TARGET_HMAC: u32 = 0x0200;
 /// Same fields as `ACVP_TARGET_HMAC`; runs `hmac_init`, `update`, `finalize`.
